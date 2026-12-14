@@ -199,6 +199,7 @@
         <dt>Points envoyés</dt><dd id="f-points">–</dd>
         <dt>Écart avec l’original</dt><dd id="f-ecart">–</dd>
         <dt>Chemins autour</dt><dd id="f-chemins">–</dd>
+        <dt>Points d’intérêt</dt><dd id="f-pois">–</dd>
         <dt>Poids du fichier</dt><dd id="f-poids">–</dd>
       </dl>
 
@@ -358,7 +359,18 @@ var Core = (function () {
       if (!liste.length) liste = doc.getElementsByTagName(parents[p]);
       if (liste.length) nom = texte(liste[0], "name");
     }
-    return { nom: nom, points: points };
+
+    // Points d'intérêt (ravitos, sommets…) : les « wpt » du GPX, avec leur nom.
+    var pois = [];
+    var wpts = doc.getElementsByTagNameNS("*", "wpt");
+    if (!wpts.length) wpts = doc.getElementsByTagName("wpt");
+    for (var w = 0; w < wpts.length; w++) {
+      var wlat = parseFloat(wpts[w].getAttribute("lat")), wlon = parseFloat(wpts[w].getAttribute("lon"));
+      if (!isFinite(wlat) || !isFinite(wlon)) continue;
+      var wnom = texte(wpts[w], "name") || texte(wpts[w], "desc") || texte(wpts[w], "type") || "";
+      pois.push({ lat: wlat, lon: wlon, nom: wnom.replace(/\s+/g, " ").trim() });
+    }
+    return { nom: nom, points: points, pois: pois };
   }
 
   function haversine(a, b) {
@@ -826,7 +838,7 @@ var Core = (function () {
   }
 
   // Fabrique l'objet envoyé à la montre : { s, x, y, e?, rx?, ry?, rn? }
-  function fabriquer(points, nom, longueurM, avecDenivele, chemins) {
+  function fabriquer(points, nom, longueurM, avecDenivele, chemins, pois) {
     var n = points.length, b = boite(points);
     // Le centre est arrondi comme le fera la montre (nombre 32 bits),
     // pour que la montre et la page calculent avec exactement le même centre.
@@ -910,6 +922,50 @@ var Core = (function () {
       });
       if (gardes.length) msg.jd = gardes.slice(0, 80).map(function (pos) { return Math.round(pos * R); });
     }
+    // Points d'intérêt : distance depuis le départ (m) le long du tracé envoyé, et nom.
+    // Un point à moins de 150 m du tracé compte à chaque passage (aller-retour, boucle).
+    var apercu = [];
+    if (pois && pois.length) {
+      var cumP = [0];
+      for (var c2 = 1; c2 < n; c2++) {
+        cumP.push(cumP[c2 - 1] + Math.sqrt(Math.pow(fx[c2] - fx[c2 - 1], 2) + Math.pow(fy[c2] - fy[c2 - 1], 2)));
+      }
+      var limiteP = 150 / R, trouves = [];
+      pois.forEach(function (p) {
+        var q = projeter(p.lat * RAD, p.lon * RAD, latC, lonC);
+        var enCours = null;
+        for (var g = 0; g < n - 1; g++) {
+          var ax = fx[g], ay = fy[g], sx = fx[g + 1] - ax, sy = fy[g + 1] - ay;
+          var l2 = sx * sx + sy * sy, t = l2 > 0 ? ((q[0] - ax) * sx + (q[1] - ay) * sy) / l2 : 0;
+          if (t < 0) t = 0; else if (t > 1) t = 1;
+          var ex = q[0] - ax - t * sx, ey = q[1] - ay - t * sy, ecartPt = Math.sqrt(ex * ex + ey * ey);
+          if (ecartPt <= limiteP) {
+            if (!enCours || ecartPt < enCours.d) {
+              enCours = { d: ecartPt, pos: cumP[g] + t * Math.sqrt(l2), x: ax + t * sx, y: ay + t * sy };
+            }
+          } else if (enCours) {
+            trouves.push({ pos: enCours.pos, nom: p.nom, x: enCours.x, y: enCours.y }); enCours = null;
+          }
+        }
+        if (enCours) trouves.push({ pos: enCours.pos, nom: p.nom, x: enCours.x, y: enCours.y });
+      });
+      // pas de point au départ même (la montre l'annoncerait tout de suite)
+      trouves = trouves.filter(function (o) { return o.pos * R >= 30; });
+      trouves.sort(function (u, v) { return u.pos - v.pos; });
+      var gardesP = [];
+      trouves.forEach(function (o) {       // même point trouvé deux fois au même endroit : on n'en garde qu'un
+        var der = gardesP[gardesP.length - 1];
+        if (!der || o.pos - der.pos > 30 / R || o.nom !== der.nom) gardesP.push(o);
+      });
+      gardesP = gardesP.slice(0, 30);
+      if (gardesP.length) {
+        msg.pd = gardesP.map(function (o) { return Math.round(o.pos * R); });
+        msg.pn = gardesP.map(function (o) { return o.nom.slice(0, 16); });
+        apercu = gardesP;
+      }
+    }
+    // pour l'aperçu de la page seulement (pas envoyé : non énumérable)
+    Object.defineProperty(msg, "apercuPoints", { value: apercu, enumerable: false });
     return msg;
   }
 
@@ -926,7 +982,7 @@ var Core = (function () {
   if (typeof document === "undefined") return;
   var $ = function (id) { return document.getElementById(id); };
   var FICHIER = "track.json";
-  var etat = { brut: null, nomFichier: "", longueur: 0, aDenivele: false, json: "",
+  var etat = { brut: null, pois: [], nomFichier: "", longueur: 0, aDenivele: false, json: "",
                chemins: null, cheminsEtat: "", cheminsRaison: "", jeton: 0 };
   var MAX_POINTS_CHEMINS = 500;      // limite pour la mémoire de la montre
 
@@ -1025,6 +1081,13 @@ var Core = (function () {
     }
     g.stroke();
 
+    // points d'intérêt : carrés verts, comme sur la montre
+    (msg.apercuPoints || []).forEach(function (o) {
+      var px = X(o.x * Core.ECHELLE), py = Y(o.y * Core.ECHELLE);
+      g.fillStyle = "#1fa83a"; g.strokeStyle = "#17211c"; g.lineWidth = 2;
+      g.fillRect(px - 8, py - 8, 16, 16); g.strokeRect(px - 8, py - 8, 16, 16);
+    });
+
     // arrivée : rond creux. départ : rond plein bleu (la couleur du curseur).
     g.lineWidth = 4; g.strokeStyle = "#17211c"; g.fillStyle = "#ffffff";
     g.beginPath(); g.arc(X(msg.x[n - 1]), Y(msg.y[n - 1]), 9, 0, 2 * Math.PI); g.fill(); g.stroke();
@@ -1047,13 +1110,16 @@ var Core = (function () {
     var nom = $("nom").value.trim() || "Parcours";
     var avecChemins = $("chemins").checked && Array.isArray(etat.chemins);
     var msg = Core.fabriquer(leger.points, nom, etat.longueur, etat.aDenivele && $("denivele").checked,
-                             avecChemins ? etat.chemins : null);
+                             avecChemins ? etat.chemins : null, etat.pois);
     etat.json = JSON.stringify(msg);
 
     var octets = new Blob([etat.json]).size;
     $("f-distance").textContent = nombre(etat.longueur / 1000, 1) + " km";
     $("f-points").textContent = leger.points.length + " sur " + points.length;
     $("f-ecart").textContent = leger.ecart < 1 ? "moins de 1 m" : nombre(leger.ecart, 0) + " m au plus";
+    var nbPois = msg.pd ? msg.pd.length : 0;
+    $("f-pois").textContent = !etat.pois.length ? "aucun dans le GPX"
+      : nbPois + " passage" + (nbPois > 1 ? "s" : "") + " (" + etat.pois.length + " dans le GPX)";
     $("f-poids").textContent = nombre(octets / 1000, 1) + " ko" + (octets > 30000 ? " (lourd : baisse le nombre de points)" : "");
     if (!$("chemins").checked) {
       $("f-chemins").textContent = "non";
@@ -1073,6 +1139,7 @@ var Core = (function () {
   function chargerTexte(xml, nomFichier) {
     var gpx = Core.lireGpx(xml, DOMParser);
     etat.brut = gpx.points;
+    etat.pois = gpx.pois || [];
     etat.nomFichier = nomFichier || "";
     etat.longueur = Core.longueur(gpx.points);
     etat.aDenivele = gpx.points.every(function (p) { return p.ele !== null; });
