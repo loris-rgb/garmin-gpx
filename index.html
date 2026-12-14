@@ -768,6 +768,23 @@ var Core = (function () {
       return ch.map(function (p) { var q = m(p); return distTrace(q[0], q[1]); });
     });
 
+    // Carrefours : les endroits où un chemin quitte le tracé ou le rejoint.
+    // « près » = à moins de 12 m du tracé, « loin » = à plus de 25 m.
+    var carrefours = [];
+    chemins.forEach(function (ch, k) {
+      var d = mesures[k], situation = null, dernierPres = null;
+      for (var i = 0; i < ch.length; i++) {
+        if (d[i] < 12) {
+          if (situation === "loin") carrefours.push(ch[i]);
+          situation = "pres"; dernierPres = ch[i];
+        } else if (d[i] > 25) {
+          if (situation === "pres") carrefours.push(dernierPres);
+          situation = "loin";
+        }
+      }
+    });
+    function fini(liste) { liste.carrefours = carrefours; return liste; }
+
     function decouper(rayon, tol) {
       var morceaux = [];
       chemins.forEach(function (ch, k) {
@@ -796,7 +813,7 @@ var Core = (function () {
     for (var e = 0; e < essais.length; e++) {
       morceaux = decouper(essais[e][0], essais[e][1]);
       var total = morceaux.reduce(function (a, mc) { return a + mc.points.length; }, 0);
-      if (total <= maxPts) return morceaux.map(function (mc) { return mc.points; });
+      if (total <= maxPts) return fini(morceaux.map(function (mc) { return mc.points; }));
     }
     // toujours trop : on garde les morceaux les plus proches du tracé
     morceaux.sort(function (a, c) { return a.proche - c.proche; });
@@ -805,7 +822,7 @@ var Core = (function () {
       if (n + morceaux[j].points.length > maxPts) continue;
       sortie.push(morceaux[j].points); n += morceaux[j].points.length;
     }
-    return sortie;
+    return fini(sortie);
   }
 
   // Fabrique l'objet envoyé à la montre : { s, x, y, e?, rx?, ry?, rn? }
@@ -863,6 +880,36 @@ var Core = (function () {
       });
       msg.rx = rx; msg.ry = ry; msg.rn = rn;
     }
+    // Carrefours : leur distance depuis le départ, en mètres, le long du tracé envoyé.
+    if (chemins && chemins.carrefours && chemins.carrefours.length) {
+      var cumT = [0];
+      for (var c = 1; c < n; c++) {
+        cumT.push(cumT[c - 1] + Math.sqrt(Math.pow(fx[c] - fx[c - 1], 2) + Math.pow(fy[c] - fy[c - 1], 2)));
+      }
+      var limite = 25 / R, passages = [];
+      chemins.carrefours.forEach(function (p) {
+        var q = projeter(p.lat * RAD, p.lon * RAD, latC, lonC);
+        var enCours = null;       // le tracé peut passer plusieurs fois au même carrefour
+        for (var g = 0; g < n - 1; g++) {
+          var ax = fx[g], ay = fy[g], sx = fx[g + 1] - ax, sy = fy[g + 1] - ay;
+          var l2 = sx * sx + sy * sy, t = l2 > 0 ? ((q[0] - ax) * sx + (q[1] - ay) * sy) / l2 : 0;
+          if (t < 0) t = 0; else if (t > 1) t = 1;
+          var ex = q[0] - ax - t * sx, ey = q[1] - ay - t * sy, ecartPt = Math.sqrt(ex * ex + ey * ey);
+          if (ecartPt <= limite) {
+            if (!enCours || ecartPt < enCours.d) enCours = { d: ecartPt, pos: cumT[g] + t * Math.sqrt(l2) };
+          } else if (enCours) {
+            passages.push(enCours.pos); enCours = null;
+          }
+        }
+        if (enCours) passages.push(enCours.pos);
+      });
+      passages.sort(function (u, v) { return u - v; });
+      var gardes = [];
+      passages.forEach(function (pos) {
+        if (!gardes.length || pos - gardes[gardes.length - 1] > 30 / R) gardes.push(pos);
+      });
+      if (gardes.length) msg.jd = gardes.slice(0, 80).map(function (pos) { return Math.round(pos * R); });
+    }
     return msg;
   }
 
@@ -881,7 +928,7 @@ var Core = (function () {
   var FICHIER = "track.json";
   var etat = { brut: null, nomFichier: "", longueur: 0, aDenivele: false, json: "",
                chemins: null, cheminsEtat: "", cheminsRaison: "", jeton: 0 };
-  var MAX_POINTS_CHEMINS = 600;      // limite pour la mémoire de la montre
+  var MAX_POINTS_CHEMINS = 500;      // limite pour la mémoire de la montre
 
   function memoire(cle, valeur) {
     try {
@@ -1012,7 +1059,7 @@ var Core = (function () {
       $("f-chemins").textContent = "non";
     } else if (avecChemins) {
       var nbPts = msg.rx ? msg.rx.length : 0;
-      $("f-chemins").textContent = nbPts ? nbPts + " points" : "aucun trouvé";
+      $("f-chemins").textContent = nbPts ? nbPts + " points" + (msg.jd ? ", " + msg.jd.length + " carrefours" : "") : "aucun trouvé";
     } else {
       $("f-chemins").textContent = etat.cheminsEtat || "–";
     }
